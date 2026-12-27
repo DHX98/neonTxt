@@ -1,0 +1,41 @@
+{
+  "type": "object",
+  "properties": {
+    "items": {
+      "type": "array",
+      "description": "Classification result for every non-empty inbox .txt file",
+      "items": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "Exact filename inside inbox/ (e.g. 2026-12-27_143012.txt)"
+          },
+          "category": {
+            "type": "string",
+            "description": "Concise freeform category name in Chinese or short English, STRICTLY <= 8 characters (e.g. 日报, 代码Prompt, 排查记录, 会议纪要, 灵感速记)"
+          },
+          "title": {
+            "type": "string",
+            "description": "Concise content title STRICTLY <= 8 characters, no date prefix, no extension, no punctuation"
+          },
+          "summary": {
+            "type": "string",
+            "description": "One plain sentence (<= 60 Chinese characters) summarizing key content"
+          },
+          "tags": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "1 to 3 short keywords for fuzzy search"
+          }
+        },
+        "required": ["file", "category", "title", "summary"]
+      }
+    },
+    "daily_summary": {
+      "type": "string",
+      "description": "Concise plain-text Markdown summary of today's notes grouped by category, plus extracted action items if any"
+    }
+  },
+  "required": ["items", "daily_summary"]
+}

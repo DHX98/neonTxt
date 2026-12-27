@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <!-- Pure Apple Blue-Sky single-family palette (clean on both light & dark surfaces) -->
+    <linearGradient id="leftPillar" x1="132" y1="458" x2="132" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="58%" stop-color="#0A84FF"/>
+      <stop offset="100%" stop-color="#0066E5"/>
+    </linearGradient>
+
+    <linearGradient id="rightPillar" x1="380" y1="458" x2="380" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0066E5"/>
+      <stop offset="44%" stop-color="#0A84FF"/>
+      <stop offset="100%" stop-color="#5AC8FA"/>
+    </linearGradient>
+
+    <linearGradient id="ribbonMain" x1="120" y1="70" x2="395" y2="442" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7AD7FF"/>
+      <stop offset="46%" stop-color="#2997FF"/>
+      <stop offset="100%" stop-color="#0071E3"/>
+    </linearGradient>
+
+    <!-- Silky perpendicular origami fold gradients fading completely to 0 before polygon bounds -->
+    <!-- Lower-left diagonal edge passes through (96.01, 128.65) with outward normal (-0.7824, +0.6229) -->
+    <linearGradient id="shadeLeft" x1="142" y1="186" x2="72" y2="242" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#061E47" stop-opacity="0.34"/>
+      <stop offset="48%" stop-color="#061E47" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#061E47" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Upper-right diagonal edge passes through (415.99, 383.35) with outward normal (+0.7824, -0.6229) -->
+    <linearGradient id="shadeRight" x1="370" y1="326" x2="440" y2="270" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#061E47" stop-opacity="0.34"/>
+      <stop offset="48%" stop-color="#061E47" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#061E47" stop-opacity="0"/>
+    </linearGradient>
+
+    <clipPath id="clipLeft">
+      <rect x="86" y="54" width="92" height="404" rx="46" ry="46"/>
+    </clipPath>
+
+    <clipPath id="clipRight">
+      <rect x="334" y="54" width="92" height="404" rx="46" ry="46"/>
+    </clipPath>
+  </defs>
+
+  <!-- Left vertical pillar (exact R=46 capsule) -->
+  <rect x="86" y="54" width="92" height="404" rx="46" ry="46" fill="url(#leftPillar)"/>
+
+  <!-- Right vertical pillar (exact R=46 capsule) -->
+  <rect x="334" y="54" width="92" height="404" rx="46" ry="46" fill="url(#rightPillar)"/>
+
+  <!-- Seamless soft origami fold shadows (fade completely to 0 within clip) -->
+  <g clip-path="url(#clipLeft)">
+    <polygon points="86,116 200,260 60,372 40,140" fill="url(#shadeLeft)"/>
+  </g>
+  <g clip-path="url(#clipRight)">
+    <polygon points="426,396 312,252 452,140 472,372" fill="url(#shadeRight)"/>
+  </g>
+
+  <!-- Front folded diagonal ribbon sharing exact R=46 circles at (132,100) and (380,412) -->
+  <path d="M 167.99 71.35 L 415.99 383.35 A 46 46 0 1 1 344.01 440.65 L 96.01 128.65 A 46 46 0 1 1 167.99 71.35 Z"
+        fill="url(#ribbonMain)"/>
+</svg>

@@ -1,0 +1,7 @@
+neonTxt.exe
+neonTxt.config.json
+*.log
+*.tmp
+*.zip
+.DS_Store
+Thumbs.db
