@@ -34,6 +34,7 @@ if (-not (Test-Path $csc)) {
 
 $csFiles = @(
     (Join-Path $SrcDir 'App.cs'),
+    (Join-Path $SrcDir 'MiniJson.cs'),
     (Join-Path $SrcDir 'Settings.cs'),
     (Join-Path $SrcDir 'PinyinHelper.cs'),
     (Join-Path $SrcDir 'NoteStore.cs'),
@@ -58,9 +59,7 @@ $cscArgs = @(
     "/r:$wpfDir\PresentationCore.dll",
     "/r:$wpfDir\WindowsBase.dll",
     "/r:$fxDir\System.Xaml.dll",
-    "/r:$fxDir\System.Core.dll",
-    "/r:$fxDir\System.Web.Extensions.dll",
-    "/r:$fxDir\Microsoft.VisualBasic.dll"
+    "/r:$fxDir\System.Core.dll"
 ) + $csFiles
 
 Write-Host "Compiling neonTxt.exe..."

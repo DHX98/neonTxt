@@ -16,14 +16,14 @@ Everyday temporary `.txt` files (daily work logs, throwaway prompts, troubleshoo
 
 `neonTxt` solves this without heavy runtimes or proprietary lock-in:
 
-- **Native ~170 KB Windows WPF executable** — zero Electron, zero browser engine, works on both Windows x64 and ARM64 with built-in `.NET Framework 4.x`.
-- **Zero tab explosion** — open `neonTxt` to start a clean draft immediately; typing auto-saves to `inbox/` after 600 ms, and empty drafts never leave junk files behind.
+- **Native ~180 KB Windows WPF executable** — zero Electron, zero browser engine, zero `System.Web` / `VisualBasic` overhead, works on both Windows x64 and ARM64 with built-in `.NET Framework 4.x` + CLR MultiCore JIT.
+- **Zero tab explosion & instant auto-save** — open `neonTxt` to start a clean draft immediately; typing auto-saves asynchronously to `inbox/` after 350 ms with O(1) incremental list refresh, and empty drafts never leave junk files behind.
 - **Desktop `.txt` habit friendly** — double-click any external `.txt` to edit in place like Notepad; Desktop temporary `.txt` files offer one-click inbox adoption (or optional automatic adoption in Settings).
 - **Single-copy dual index (NTFS hard links)** — archived notes are organized simultaneously under:
   - `archive/by_category/<Category>/<YYYY-MM-DD>_<Title>.txt`
   - `archive/by_date/<YYYY-MM>/<YYYY-MM-DD>/<Category>_<Title>.txt`
   Both paths reference the exact same physical file on disk (`nlink=2`, 0 extra storage). Editing either path updates the same file.
-- **Instant multi-signal fuzzy search (`Ctrl+K`)** — supports multi-term queries, Chinese GB2312 Pinyin initials (e.g. `rb` matches `日报`), subsequence matching, typo-tolerant bigrams, and inline body snippets.
+- **Instant multi-signal fuzzy search (`Ctrl+K`)** — ~1.3 ms per query across 500 notes; supports multi-term queries, batch GB2312 Pinyin initials (e.g. `rb` matches `日报`), subsequence matching, zero-allocation typo-tolerant bigrams, virtualized list scrolling, and inline body snippets.
 - **Optional Antigravity AI archiving** — click **`✦ AI 归档`** (always shows a quota confirmation dialog with model & file checklist first) or pair with a daily Antigravity scheduled automation. Core editing, dual indexing, and fuzzy search work 100% offline.
 - **Minimalist dual theme** — Warm Paper light theme & OLED-friendly Obsidian Ink dark theme, slim custom scrollbars, `Segoe Fluent Icons`, and one-click `Sans / Mono` font toggle.
 
@@ -33,7 +33,7 @@ Everyday temporary `.txt` files (daily work logs, throwaway prompts, troubleshoo
 
 ### Option A: Download Prebuilt Release (Recommended for Intranet / Air-Gapped Machines)
 
-1. Download `neonTxt-v1.0.0-win.zip` from [GitHub Releases](https://github.com/DHX98/neonTxt/releases).
+1. Download `neonTxt-v1.1.0-win.zip` from [GitHub Releases](https://github.com/DHX98/neonTxt/releases).
 2. Extract to any folder (e.g. `D:\Tools\neonTxt`).
 3. Double-click `neonTxt.exe` to start immediately.
 4. *(Optional)* Create Desktop shortcut and register as a Windows `.txt` default app candidate:

@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.IO;
 using System.Text;
 using System.Threading.Tasks;
-using System.Web.Script.Serialization;
 
 namespace NeonTxt
 {
@@ -106,6 +105,53 @@ namespace NeonTxt
             return null;
         }
 
+        private static ArchiveRunResult ParseResultJson(string json)
+        {
+            Dictionary<string, object> map = MiniJson.ParseObject(json);
+            if (map == null) return null;
+
+            ArchiveRunResult res = new ArchiveRunResult
+            {
+                ok = MiniJson.GetBool(map, "ok", false),
+                status = MiniJson.GetString(map, "status", ""),
+                message = MiniJson.GetString(map, "message", ""),
+                error = MiniJson.GetString(map, "error", ""),
+                model = MiniJson.GetString(map, "model", ""),
+                movedCount = MiniJson.GetInt(map, "movedCount", 0),
+                skippedCount = MiniJson.GetInt(map, "skippedCount", 0),
+                digestPath = MiniJson.GetString(map, "digestPath", ""),
+                durationSeconds = MiniJson.GetDouble(map, "durationSeconds", 0),
+                totalTokens = MiniJson.GetInt(map, "totalTokens", 0)
+            };
+
+            object movedObj;
+            if (map.TryGetValue("moved", out movedObj))
+            {
+                List<object> list = movedObj as List<object>;
+                if (list != null)
+                {
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        var itemMap = list[i] as Dictionary<string, object>;
+                        if (itemMap == null) continue;
+                        res.moved.Add(new ArchivedItemInfo
+                        {
+                            file = MiniJson.GetString(itemMap, "file", ""),
+                            category = MiniJson.GetString(itemMap, "category", ""),
+                            title = MiniJson.GetString(itemMap, "title", ""),
+                            summary = MiniJson.GetString(itemMap, "summary", ""),
+                            noteDate = MiniJson.GetString(itemMap, "noteDate", ""),
+                            relDest = MiniJson.GetString(itemMap, "relDest", ""),
+                            destPath = MiniJson.GetString(itemMap, "destPath", ""),
+                            dateIndexRelPath = MiniJson.GetString(itemMap, "dateIndexRelPath", ""),
+                            hardLinked = MiniJson.GetBool(itemMap, "hardLinked", false)
+                        });
+                    }
+                }
+            }
+            return res;
+        }
+
         public static Task<ArchiveRunResult> RunAsync(string notesRoot, string model, List<string> selectedFiles)
         {
             return Task.Run(delegate
@@ -117,7 +163,7 @@ namespace NeonTxt
                     {
                         ok = false,
                         status = "error",
-                        error = "未找到归档脚本: " + scriptPath
+                        error = "未找到归档脚本：" + scriptPath
                     };
                 }
 
@@ -175,14 +221,8 @@ namespace NeonTxt
                         {
                             try
                             {
-                                JavaScriptSerializer ser = new JavaScriptSerializer();
-                                ser.MaxJsonLength = 16 * 1024 * 1024;
-                                ArchiveRunResult parsed = ser.Deserialize<ArchiveRunResult>(stdout.Trim());
-                                if (parsed != null)
-                                {
-                                    if (parsed.moved == null) parsed.moved = new List<ArchivedItemInfo>();
-                                    return parsed;
-                                }
+                                ArchiveRunResult parsed = ParseResultJson(stdout.Trim());
+                                if (parsed != null) return parsed;
                             }
                             catch { }
                         }
@@ -201,7 +241,7 @@ namespace NeonTxt
                     {
                         ok = false,
                         status = "error",
-                        error = "启动归档进程失败（请确认已安装 Node.js 与 agy CLI）: " + ex.Message
+                        error = "启动归档进程失败（请确认已安装 Node.js 与 agy CLI）：" + ex.Message
                     };
                 }
             });

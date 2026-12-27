@@ -105,7 +105,7 @@ namespace NeonTxt
             });
             ns.Children.Add(new TextBlock
             {
-                Text = string.Format("共 {0} 篇待归档（约 {1} 字）。AI 将生成 ≤8字分类与标题，移入 by_category/ 并建立 by_date/ 单份硬链接与今日总结。",
+                Text = string.Format("共 {0} 篇待归档（约 {1} 字）。AI 将按内容生成 ≤ 8 字分类与标题，移入 by_category/ 并建立 by_date/ 单份硬链接与今日总结。",
                     pendingItems.Count, totalChars),
                 FontSize = 12,
                 Foreground = theme.TextSecondary,
@@ -558,7 +558,7 @@ namespace NeonTxt
             form.Children.Add(_autoAdoptCheck);
             form.Children.Add(new TextBlock
             {
-                Text = "开启后自动转存到 notes/inbox/ 并清理桌面空文件；非桌面文件绝不移动。",
+                Text = "开启后自动转存到 inbox/ 并将桌面原空文件移入回收站；非桌面文件绝不移动。",
                 FontSize = 11.5,
                 Foreground = theme.TextMuted,
                 TextWrapping = TextWrapping.Wrap,

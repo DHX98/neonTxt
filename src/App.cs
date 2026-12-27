@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Runtime;
 using System.Text;
 using System.Windows;
 
@@ -7,6 +8,21 @@ namespace NeonTxt
 {
     public static class Program
     {
+        private static void InitMultiCoreJit()
+        {
+            try
+            {
+                string jitDir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "neonTxt",
+                    "jit");
+                Directory.CreateDirectory(jitDir);
+                ProfileOptimization.SetProfileRoot(jitDir);
+                ProfileOptimization.StartProfile("neontxt.jitprofile");
+            }
+            catch { }
+        }
+
         private static void LogCrash(string phase, Exception ex)
         {
             try
@@ -27,6 +43,8 @@ namespace NeonTxt
         [STAThread]
         public static void Main(string[] args)
         {
+            InitMultiCoreJit();
+
             AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e)
             {
                 LogCrash("AppDomain", e.ExceptionObject as Exception);

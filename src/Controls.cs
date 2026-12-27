@@ -19,8 +19,18 @@ namespace NeonTxt
         public static readonly FontFamily DisplayFont = new FontFamily("Segoe UI Variable Display, Microsoft YaHei UI, Segoe UI");
         public static readonly FontFamily MonoFont = new FontFamily("Cascadia Mono, Consolas, Microsoft YaHei UI");
 
+        private static readonly System.Collections.Generic.Dictionary<string, ControlTemplate> _btnTemplateCache =
+            new System.Collections.Generic.Dictionary<string, ControlTemplate>(StringComparer.Ordinal);
+
         public static ControlTemplate CreateRoundedButtonTemplate(SolidColorBrush hoverBg, double radius)
         {
+            string key = hoverBg.Color.ToString() + "|" + radius.ToString("F1");
+            ControlTemplate cached;
+            if (_btnTemplateCache.TryGetValue(key, out cached))
+            {
+                return cached;
+            }
+
             ControlTemplate template = new ControlTemplate(typeof(Button));
             FrameworkElementFactory border = new FrameworkElementFactory(typeof(Border));
             border.Name = "bd";
@@ -45,6 +55,8 @@ namespace NeonTxt
             disabled.Setters.Add(new Setter(UIElement.OpacityProperty, 0.45, "bd"));
             template.Triggers.Add(disabled);
 
+            template.Seal();
+            _btnTemplateCache[key] = template;
             return template;
         }
 
@@ -276,12 +288,22 @@ namespace NeonTxt
             return sep;
         }
 
+        private static Style _cachedDarkScrollBarStyle;
+        private static Style _cachedLightScrollBarStyle;
+
         /// <summary>
         /// Installs slim, borderless capsule scrollbars across a window (eliminates grey Aero scrollbars).
-        /// Uses built-in WPF XamlReader so Track.Thumb and repeat buttons bind cleanly.
+        /// Cached statically per theme so XAML is parsed at most once per process lifetime.
         /// </summary>
         public static void ApplyMinimalScrollBars(FrameworkElement host, ThemePalette theme)
         {
+            Style cached = theme.IsDark ? _cachedDarkScrollBarStyle : _cachedLightScrollBarStyle;
+            if (cached != null)
+            {
+                host.Resources[typeof(ScrollBar)] = cached;
+                return;
+            }
+
             string thumbHex = theme.ScrollThumb.Color.ToString();
             string hoverHex = theme.ScrollThumbHover.Color.ToString();
             string xaml = string.Format(@"
@@ -364,6 +386,8 @@ namespace NeonTxt
             try
             {
                 Style sbStyle = (Style)System.Windows.Markup.XamlReader.Parse(xaml);
+                if (theme.IsDark) _cachedDarkScrollBarStyle = sbStyle;
+                else _cachedLightScrollBarStyle = sbStyle;
                 host.Resources[typeof(ScrollBar)] = sbStyle;
             }
             catch { }

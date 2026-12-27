@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 
 namespace NeonTxt
 {
@@ -11,8 +10,19 @@ namespace NeonTxt
         public string Snippet { get; set; }
     }
 
+    /// <summary>
+    /// High-speed, near-zero-allocation fuzzy search engine using precomputed lowercase
+    /// fields and packed 32-bit character bigrams (no HashSet/Substring churn per note).
+    /// </summary>
     public static class FuzzyMatcher
     {
+        private struct PreparedTerm
+        {
+            public string Text;
+            public bool IsAsciiAlphaNum;
+            public int[] UniqueBigrams;
+        }
+
         public static List<SearchResult> Search(
             List<NoteItem> notes,
             string query,
@@ -22,48 +32,38 @@ namespace NeonTxt
             string dateFilter,
             string dateRangeFilter)
         {
-            IEnumerable<NoteItem> filtered = notes;
+            bool isDateMode = (indexMode == "date");
+            bool filterDateExact = isDateMode && !string.IsNullOrEmpty(dateFilter) && dateFilter != "全部日期";
+            bool filterDateToday = isDateMode && !filterDateExact && dateRangeFilter == "today";
+            bool filterDateWeek = isDateMode && !filterDateExact && dateRangeFilter == "week";
+            string todayStr = filterDateToday ? DateTime.Now.ToString("yyyy-MM-dd") : null;
+            string weekCutoffStr = filterDateWeek ? DateTime.Now.AddDays(-6).ToString("yyyy-MM-dd") : null;
 
-            if (indexMode == "date")
-            {
-                if (!string.IsNullOrEmpty(dateFilter) && dateFilter != "全部日期")
-                {
-                    filtered = filtered.Where(n => string.Equals(n.NoteDate, dateFilter, StringComparison.OrdinalIgnoreCase));
-                }
-                else if (dateRangeFilter == "today")
-                {
-                    string today = DateTime.Now.ToString("yyyy-MM-dd");
-                    filtered = filtered.Where(n => string.Equals(n.NoteDate, today, StringComparison.OrdinalIgnoreCase));
-                }
-                else if (dateRangeFilter == "week")
-                {
-                    string cutoff = DateTime.Now.AddDays(-6).ToString("yyyy-MM-dd");
-                    filtered = filtered.Where(n => string.CompareOrdinal(n.NoteDate ?? "", cutoff) >= 0);
-                }
-            }
-            else
-            {
-                if (!string.IsNullOrEmpty(bucketFilter) && bucketFilter != "all")
-                {
-                    filtered = filtered.Where(n => string.Equals(n.Bucket, bucketFilter, StringComparison.OrdinalIgnoreCase));
-                }
-                if (!string.IsNullOrEmpty(categoryFilter) && categoryFilter != "全部分类")
-                {
-                    filtered = filtered.Where(n => string.Equals(n.Category, categoryFilter, StringComparison.OrdinalIgnoreCase));
-                }
-            }
+            bool filterBucket = !isDateMode && !string.IsNullOrEmpty(bucketFilter) && bucketFilter != "all";
+            bool filterCategory = !isDateMode && !string.IsNullOrEmpty(categoryFilter) && categoryFilter != "全部分类";
 
             string trimmed = (query ?? string.Empty).Trim();
+            int nCount = notes.Count;
+
             if (trimmed.Length == 0)
             {
-                var plain = filtered.Select(n => new SearchResult
+                var plain = new List<SearchResult>(nCount);
+                for (int i = 0; i < nCount; i++)
                 {
-                    Item = n,
-                    Score = 0,
-                    Snippet = !string.IsNullOrEmpty(n.Summary) ? n.Summary : n.PreviewLine
-                }).ToList();
+                    NoteItem n = notes[i];
+                    if (!MatchesFilters(n, filterDateExact, dateFilter, filterDateToday, todayStr, filterDateWeek, weekCutoffStr, filterBucket, bucketFilter, filterCategory, categoryFilter))
+                    {
+                        continue;
+                    }
+                    plain.Add(new SearchResult
+                    {
+                        Item = n,
+                        Score = 0,
+                        Snippet = !string.IsNullOrEmpty(n.Summary) ? n.Summary : n.PreviewLine
+                    });
+                }
 
-                if (indexMode == "date")
+                if (isDateMode)
                 {
                     plain.Sort(delegate(SearchResult a, SearchResult b)
                     {
@@ -75,24 +75,42 @@ namespace NeonTxt
                 return plain;
             }
 
-            string[] terms = trimmed
+            string[] rawTerms = trimmed
                 .ToLowerInvariant()
                 .Split(new char[] { ' ', '\t', '　' }, StringSplitOptions.RemoveEmptyEntries);
 
-            var strictMatches = new List<SearchResult>();
-            var partialMatches = new List<SearchResult>();
-
-            foreach (NoteItem note in filtered)
+            PreparedTerm[] terms = new PreparedTerm[rawTerms.Length];
+            for (int i = 0; i < rawTerms.Length; i++)
             {
+                string rt = rawTerms[i];
+                terms[i] = new PreparedTerm
+                {
+                    Text = rt,
+                    IsAsciiAlphaNum = IsAsciiAlphaNum(rt),
+                    UniqueBigrams = BuildUniqueBigrams(rt)
+                };
+            }
+
+            DateTime now = DateTime.Now;
+            var strictMatches = new List<SearchResult>(Math.Min(nCount, 64));
+            var partialMatches = new List<SearchResult>(Math.Min(nCount, 32));
+
+            for (int i = 0; i < nCount; i++)
+            {
+                NoteItem note = notes[i];
+                if (!MatchesFilters(note, filterDateExact, dateFilter, filterDateToday, todayStr, filterDateWeek, weekCutoffStr, filterBucket, bucketFilter, filterCategory, categoryFilter))
+                {
+                    continue;
+                }
+
                 double totalScore = 0;
                 int matchedTermCount = 0;
                 string bestSnippet = null;
 
-                for (int i = 0; i < terms.Length; i++)
+                for (int t = 0; t < terms.Length; t++)
                 {
-                    string term = terms[i];
                     string termSnippet;
-                    double s = ScoreTerm(note, term, out termSnippet);
+                    double s = ScoreTerm(note, ref terms[t], out termSnippet);
                     if (s > 0)
                     {
                         matchedTermCount++;
@@ -109,16 +127,16 @@ namespace NeonTxt
                     strictMatches.Add(new SearchResult
                     {
                         Item = note,
-                        Score = totalScore + RecencyBonus(note.ModifiedAt),
+                        Score = totalScore + RecencyBonus(now, note.ModifiedAt),
                         Snippet = bestSnippet ?? (!string.IsNullOrEmpty(note.Summary) ? note.Summary : note.PreviewLine)
                     });
                 }
-                else if (matchedTermCount > 0)
+                else if (matchedTermCount > 0 && strictMatches.Count == 0)
                 {
                     partialMatches.Add(new SearchResult
                     {
                         Item = note,
-                        Score = totalScore * 0.5 + matchedTermCount * 15.0 + RecencyBonus(note.ModifiedAt),
+                        Score = totalScore * 0.5 + matchedTermCount * 15.0 + RecencyBonus(now, note.ModifiedAt),
                         Snippet = bestSnippet ?? (!string.IsNullOrEmpty(note.Summary) ? note.Summary : note.PreviewLine)
                     });
                 }
@@ -134,93 +152,110 @@ namespace NeonTxt
             return results;
         }
 
-        private static double RecencyBonus(DateTime modifiedAt)
+        private static bool MatchesFilters(
+            NoteItem n,
+            bool filterDateExact, string dateFilter,
+            bool filterDateToday, string todayStr,
+            bool filterDateWeek, string weekCutoffStr,
+            bool filterBucket, string bucketFilter,
+            bool filterCategory, string categoryFilter)
         {
-            double days = Math.Max(0.0, (DateTime.Now - modifiedAt).TotalDays);
-            return Math.Max(0.0, 5.0 - Math.Min(5.0, days * 0.2));
+            if (filterDateExact && !string.Equals(n.NoteDate, dateFilter, StringComparison.Ordinal)) return false;
+            if (filterDateToday && !string.Equals(n.NoteDate, todayStr, StringComparison.Ordinal)) return false;
+            if (filterDateWeek && string.CompareOrdinal(n.NoteDate ?? "", weekCutoffStr) < 0) return false;
+            if (filterBucket && !string.Equals(n.Bucket, bucketFilter, StringComparison.OrdinalIgnoreCase)) return false;
+            if (filterCategory && !string.Equals(n.Category, categoryFilter, StringComparison.OrdinalIgnoreCase)) return false;
+            return true;
         }
 
-        private static double ScoreTerm(NoteItem note, string term, out string snippet)
+        private static double RecencyBonus(DateTime now, DateTime modifiedAt)
+        {
+            double days = (now - modifiedAt).TotalDays;
+            if (days < 0.0) days = 0.0;
+            double penalty = days * 0.2;
+            return penalty >= 5.0 ? 0.0 : (5.0 - penalty);
+        }
+
+        private static double ScoreTerm(NoteItem note, ref PreparedTerm pt, out string snippet)
         {
             snippet = null;
             double best = 0;
+            string term = pt.Text;
 
-            string titleLower = (note.DisplayTitle ?? "").ToLowerInvariant();
-            string fileLower = (note.FileName ?? "").ToLowerInvariant();
-            string catLower = (note.Category ?? "").ToLowerInvariant();
-            string dateLower = (note.NoteDate ?? "").ToLowerInvariant();
-            string sumLower = (note.Summary ?? "").ToLowerInvariant();
-            string tagsJoined = (note.Tags != null && note.Tags.Count > 0)
-                ? string.Join(" ", note.Tags).ToLowerInvariant()
-                : "";
+            string titleLower = note.TitleLower ?? string.Empty;
+            string fileLower = note.FileNameLower ?? string.Empty;
+            string catLower = note.CategoryLower ?? string.Empty;
+            string dateLower = note.DateLower ?? string.Empty;
+            string sumLower = note.SummaryLower ?? string.Empty;
+            string tagsLower = note.TagsLower ?? string.Empty;
 
             int idx = titleLower.IndexOf(term, StringComparison.Ordinal);
             if (idx >= 0)
             {
-                best = Math.Max(best, idx == 0 ? 130.0 : 105.0);
+                best = idx == 0 ? 130.0 : 105.0;
             }
             else if (fileLower.IndexOf(term, StringComparison.Ordinal) >= 0)
             {
-                best = Math.Max(best, 92.0);
+                best = 92.0;
             }
 
-            if (catLower.IndexOf(term, StringComparison.Ordinal) >= 0)
+            if (best < 98.0 && catLower.IndexOf(term, StringComparison.Ordinal) >= 0)
             {
-                best = Math.Max(best, catLower == term ? 98.0 : 82.0);
+                double cs = (catLower.Length == term.Length) ? 98.0 : 82.0;
+                if (cs > best) best = cs;
             }
-            if (dateLower.IndexOf(term, StringComparison.Ordinal) >= 0)
+            if (best < 85.0 && dateLower.IndexOf(term, StringComparison.Ordinal) >= 0)
             {
-                best = Math.Max(best, 85.0);
+                best = 85.0;
             }
-            if (tagsJoined.IndexOf(term, StringComparison.Ordinal) >= 0)
+            if (best < 76.0 && tagsLower.Length > 0 && tagsLower.IndexOf(term, StringComparison.Ordinal) >= 0)
             {
-                best = Math.Max(best, 76.0);
+                best = 76.0;
             }
-
             if (sumLower.IndexOf(term, StringComparison.Ordinal) >= 0)
             {
-                best = Math.Max(best, 62.0);
+                if (62.0 > best) best = 62.0;
                 snippet = note.Summary;
             }
 
-            if (IsAsciiAlphaNum(term))
+            if (pt.IsAsciiAlphaNum && best < 78.0)
             {
-                string pyTitle = note.PinyinTitle ?? "";
-                string pyCat = note.PinyinCategory ?? "";
+                string pyTitle = note.PinyinTitle ?? string.Empty;
+                string pyCat = note.PinyinCategory ?? string.Empty;
                 if (pyTitle.IndexOf(term, StringComparison.Ordinal) >= 0)
                 {
-                    best = Math.Max(best, pyTitle.StartsWith(term, StringComparison.Ordinal) ? 78.0 : 66.0);
+                    double ps = pyTitle.StartsWith(term, StringComparison.Ordinal) ? 78.0 : 66.0;
+                    if (ps > best) best = ps;
                 }
                 else if (pyCat.IndexOf(term, StringComparison.Ordinal) >= 0)
                 {
-                    best = Math.Max(best, 64.0);
+                    if (64.0 > best) best = 64.0;
                 }
-                else if (term.Length >= 2 && IsSubsequence(term, pyTitle + pyCat))
+                else if (best < 44.0 && term.Length >= 2 && IsSubsequence(term, note.PinyinCombined ?? string.Empty))
                 {
-                    best = Math.Max(best, 44.0);
+                    best = 44.0;
                 }
             }
 
-            string headerCombined = titleLower + " " + catLower + " " + dateLower + " " + tagsJoined;
-            if (best < 50.0 && term.Length >= 2 && IsSubsequence(term, headerCombined))
+            if (best < 48.0 && term.Length >= 2 && IsSubsequence(term, note.HeaderCombinedLower ?? string.Empty))
             {
-                best = Math.Max(best, 48.0);
+                best = 48.0;
             }
 
-            string body = note.BodyText ?? "";
-            if (body.Length > 0)
+            string body = note.BodyText;
+            if (body != null && body.Length > 0 && (best < 40.0 || snippet == null))
             {
                 int bodyIdx = body.IndexOf(term, StringComparison.OrdinalIgnoreCase);
                 if (bodyIdx >= 0)
                 {
-                    best = Math.Max(best, 40.0);
+                    if (40.0 > best) best = 40.0;
                     snippet = ExtractContextSnippet(body, bodyIdx, term.Length);
                 }
             }
 
-            if (best == 0 && term.Length >= 2)
+            if (best == 0 && pt.UniqueBigrams != null && pt.UniqueBigrams.Length > 0)
             {
-                double sim = BigramDice(term, titleLower + catLower + sumLower);
+                double sim = FastBigramDice(pt.UniqueBigrams, titleLower, catLower, sumLower);
                 if (sim >= 0.34)
                 {
                     best = sim * 38.0;
@@ -232,52 +267,100 @@ namespace NeonTxt
 
         private static bool IsAsciiAlphaNum(string s)
         {
-            for (int i = 0; i < s.Length; i++)
+            int len = s.Length;
+            if (len == 0) return false;
+            for (int i = 0; i < len; i++)
             {
                 char c = s[i];
                 if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) return false;
             }
-            return s.Length > 0;
+            return true;
         }
 
         private static bool IsSubsequence(string needle, string haystack)
         {
+            int nLen = needle.Length;
+            int hLen = haystack.Length;
+            if (nLen > hLen) return false;
             int j = 0;
-            for (int i = 0; i < haystack.Length && j < needle.Length; i++)
+            char target = needle[0];
+            for (int i = 0; i < hLen; i++)
             {
-                if (haystack[i] == needle[j]) j++;
+                if (haystack[i] == target)
+                {
+                    j++;
+                    if (j == nLen) return true;
+                    target = needle[j];
+                }
             }
-            return j == needle.Length;
+            return false;
         }
 
-        private static double BigramDice(string query, string target)
+        private static int[] BuildUniqueBigrams(string term)
         {
-            if (query.Length < 2 || target.Length < 2) return 0;
-            var qBigrams = new HashSet<string>();
-            for (int i = 0; i < query.Length - 1; i++)
+            if (term.Length < 2) return null;
+            int max = term.Length - 1;
+            int[] tmp = new int[max];
+            int count = 0;
+            for (int i = 0; i < max; i++)
             {
-                qBigrams.Add(query.Substring(i, 2));
+                int packed = ((int)term[i] << 16) | (int)term[i + 1];
+                bool dup = false;
+                for (int j = 0; j < count; j++)
+                {
+                    if (tmp[j] == packed) { dup = true; break; }
+                }
+                if (!dup) tmp[count++] = packed;
             }
+            if (count == max) return tmp;
+            int[] exact = new int[count];
+            Array.Copy(tmp, exact, count);
+            return exact;
+        }
+
+        private static double FastBigramDice(int[] qBigrams, string s1, string s2, string s3)
+        {
             int hits = 0;
-            foreach (string bg in qBigrams)
+            int total = qBigrams.Length;
+            for (int i = 0; i < total; i++)
             {
-                if (target.IndexOf(bg, StringComparison.Ordinal) >= 0) hits++;
+                int bg = qBigrams[i];
+                char c0 = (char)(bg >> 16);
+                char c1 = (char)(bg & 0xFFFF);
+                if (ContainsPair(s1, c0, c1) || ContainsPair(s2, c0, c1) || ContainsPair(s3, c0, c1))
+                {
+                    hits++;
+                }
             }
-            return (double)hits / (double)qBigrams.Count;
+            return (double)hits / (double)total;
+        }
+
+        private static bool ContainsPair(string s, char c0, char c1)
+        {
+            int limit = s.Length - 1;
+            for (int i = 0; i < limit; i++)
+            {
+                if (s[i] == c0 && s[i + 1] == c1) return true;
+            }
+            return false;
         }
 
         private static string ExtractContextSnippet(string body, int matchIndex, int matchLen)
         {
             int start = Math.Max(0, matchIndex - 18);
             int end = Math.Min(body.Length, matchIndex + matchLen + 42);
-            string raw = body.Substring(start, end - start)
-                .Replace("\r\n", " ")
-                .Replace("\n", " ")
-                .Replace("\t", " ")
-                .Trim();
-            string prefix = start > 0 ? "…" : "";
-            string suffix = end < body.Length ? "…" : "";
-            return prefix + raw + suffix;
+            int span = end - start;
+            char[] buf = new char[span];
+            for (int i = 0; i < span; i++)
+            {
+                char c = body[start + i];
+                buf[i] = (c == '\r' || c == '\n' || c == '\t') ? ' ' : c;
+            }
+            string raw = new string(buf).Trim();
+            if (start > 0 && end < body.Length) return "…" + raw + "…";
+            if (start > 0) return "…" + raw;
+            if (end < body.Length) return raw + "…";
+            return raw;
         }
     }
 }

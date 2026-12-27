@@ -3,9 +3,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Text.RegularExpressions;
-using System.Web.Script.Serialization;
-using Microsoft.VisualBasic.FileIO;
 
 namespace NeonTxt
 {
@@ -17,7 +14,7 @@ namespace NeonTxt
         public string FileName { get; set; }
         public string DisplayTitle { get; set; }
         public string Category { get; set; }
-        public string NoteDate { get; set; } // YYYY-MM-DD
+        public string NoteDate { get; set; }
         public string Bucket { get; set; } // "inbox", "archive", "digests"
         public string Summary { get; set; }
         public List<string> Tags { get; set; }
@@ -28,47 +25,107 @@ namespace NeonTxt
         public string PinyinTitle { get; set; }
         public string PinyinCategory { get; set; }
 
+        // Precomputed lowercase fields for zero-allocation fuzzy search
+        public string TitleLower { get; set; }
+        public string FileNameLower { get; set; }
+        public string CategoryLower { get; set; }
+        public string DateLower { get; set; }
+        public string SummaryLower { get; set; }
+        public string TagsLower { get; set; }
+        public string HeaderCombinedLower { get; set; }
+        public string PinyinCombined { get; set; }
+
         public NoteItem()
         {
             Tags = new List<string>();
+        }
+
+        public void RebuildSearchFields()
+        {
+            TitleLower = (DisplayTitle ?? string.Empty).ToLowerInvariant();
+            FileNameLower = (FileName ?? string.Empty).ToLowerInvariant();
+            CategoryLower = (Category ?? string.Empty).ToLowerInvariant();
+            DateLower = (NoteDate ?? string.Empty).ToLowerInvariant();
+            SummaryLower = (Summary ?? string.Empty).ToLowerInvariant();
+            TagsLower = (Tags != null && Tags.Count > 0)
+                ? string.Join(" ", Tags.ToArray()).ToLowerInvariant()
+                : string.Empty;
+            HeaderCombinedLower = TitleLower + " " + CategoryLower + " " + DateLower + " " + TagsLower;
+            PinyinCombined = (PinyinTitle ?? string.Empty) + (PinyinCategory ?? string.Empty);
         }
     }
 
     public class IndexMetaEntry
     {
-        public string relPath { get; set; }
-        public string dateIndexRelPath { get; set; }
-        public bool hardLinked { get; set; }
-        public string category { get; set; }
-        public string title { get; set; }
-        public string summary { get; set; }
-        public List<string> tags { get; set; }
-        public string originalFile { get; set; }
-        public string noteDate { get; set; }
-        public string archivedAt { get; set; }
-    }
-
-    public class IndexFileModel
-    {
-        public int version { get; set; }
-        public string updatedAt { get; set; }
-        public Dictionary<string, IndexMetaEntry> entries { get; set; }
+        public string relPath;
+        public string dateIndexRelPath;
+        public string category;
+        public string title;
+        public string summary;
+        public List<string> tags;
+        public string noteDate;
     }
 
     public class NoteStore
     {
-        private static readonly Regex DatePattern = new Regex(@"(\d{4}-\d{2}-\d{2})", RegexOptions.Compiled);
-        private readonly Dictionary<string, CachedBody> _bodyCache = new Dictionary<string, CachedBody>(StringComparer.OrdinalIgnoreCase);
+        private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
+        private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
+
+        private readonly Dictionary<string, CachedNoteRecord> _itemCache =
+            new Dictionary<string, CachedNoteRecord>(StringComparer.OrdinalIgnoreCase);
+        private readonly object _cacheLock = new object();
+
+        private string _notesRootPrefix;
+        private DateTime _cachedIndexMtimeUtc = DateTime.MinValue;
+        private long _cachedIndexLen = -1;
+        private Dictionary<string, IndexMetaEntry> _cachedMetaMap =
+            new Dictionary<string, IndexMetaEntry>(StringComparer.OrdinalIgnoreCase);
+
+        private class CachedNoteRecord
+        {
+            public DateTime LastWriteUtc;
+            public long Length;
+            public string MetaSig;
+            public NoteItem Item;
+        }
+
+        private struct ScanCandidate
+        {
+            public FileInfo Info;
+            public string Bucket;
+            public string Category;
+        }
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern bool CreateHardLinkW(string lpFileName, string lpExistingFileName, IntPtr lpSecurityAttributes);
 
-        private class CachedBody
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct SHFILEOPSTRUCT
         {
-            public DateTime LastWriteUtc;
-            public long Length;
-            public string Text;
-            public string PreviewLine;
+            public IntPtr hwnd;
+            public uint wFunc;
+            public string pFrom;
+            public string pTo;
+            public ushort fFlags;
+            [MarshalAs(UnmanagedType.Bool)]
+            public bool fAnyOperationsAborted;
+            public IntPtr hNameMappings;
+            public string lpszProgressTitle;
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern int SHFileOperationW(ref SHFILEOPSTRUCT FileOp);
+
+        private static bool SendFileToRecycleBin(string path)
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return false;
+            SHFILEOPSTRUCT op = new SHFILEOPSTRUCT
+            {
+                wFunc = 0x0003, // FO_DELETE
+                pFrom = path + "\0\0",
+                fFlags = 0x0040 | 0x0010 | 0x0004 | 0x0400 // FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+            };
+            return SHFileOperationW(ref op) == 0;
         }
 
         public string NotesRoot { get; private set; }
@@ -83,13 +140,18 @@ namespace NeonTxt
         public NoteStore(string notesRoot)
         {
             NotesRoot = notesRoot;
+            _notesRootPrefix = Path.GetFullPath(notesRoot).TrimEnd('\\') + "\\";
             EnsureFolders();
         }
 
         public void SetNotesRoot(string notesRoot)
         {
             NotesRoot = notesRoot;
-            _bodyCache.Clear();
+            _notesRootPrefix = Path.GetFullPath(notesRoot).TrimEnd('\\') + "\\";
+            lock (_cacheLock) { _itemCache.Clear(); }
+            _cachedIndexMtimeUtc = DateTime.MinValue;
+            _cachedIndexLen = -1;
+            _cachedMetaMap = new Dictionary<string, IndexMetaEntry>(StringComparer.OrdinalIgnoreCase);
             EnsureFolders();
         }
 
@@ -111,29 +173,19 @@ namespace NeonTxt
                 string root = Path.GetFullPath(NotesRoot).TrimEnd('\\') + "\\";
                 return full.StartsWith(root, StringComparison.OrdinalIgnoreCase);
             }
-            catch
-            {
-                return false;
-            }
+            catch { return false; }
         }
 
-        /// <summary>
-        /// If user double-clicked a hard-linked file under archive/by_date/...,
-        /// resolve it to its single canonical path under archive/by_category/...
-        /// so the sidebar selects the single unified entry cleanly.
-        /// </summary>
         public string ResolveCanonicalIfDateLink(string fullPath)
         {
             try
             {
                 string full = Path.GetFullPath(fullPath);
                 string byDatePrefix = Path.GetFullPath(ByDateDir).TrimEnd('\\') + "\\";
-                if (!full.StartsWith(byDatePrefix, StringComparison.OrdinalIgnoreCase))
-                {
-                    return full;
-                }
+                if (!full.StartsWith(byDatePrefix, StringComparison.OrdinalIgnoreCase)) return full;
+
                 string rel = MakeRelativePath(NotesRoot, full);
-                var metaMap = LoadIndexEntries();
+                var metaMap = LoadIndexEntriesCached();
                 foreach (var kv in metaMap)
                 {
                     IndexMetaEntry m = kv.Value;
@@ -166,10 +218,7 @@ namespace NeonTxt
                     || string.Equals(dir, desktop2, StringComparison.OrdinalIgnoreCase)
                     || string.Equals(dir, desktop3, StringComparison.OrdinalIgnoreCase);
             }
-            catch
-            {
-                return false;
-            }
+            catch { return false; }
         }
 
         public static bool LooksLikeNewDesktopTempTxt(string filePath)
@@ -219,10 +268,7 @@ namespace NeonTxt
 
             if (moveInsteadOfCopy && File.Exists(destPath))
             {
-                try
-                {
-                    FileSystem.DeleteFile(sourcePath, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin);
-                }
+                try { SendFileToRecycleBin(sourcePath); }
                 catch { }
             }
             return destPath;
@@ -247,8 +293,7 @@ namespace NeonTxt
             }
             try
             {
-                UTF8Encoding strictUtf8 = new UTF8Encoding(false, true);
-                return strictUtf8.GetString(bytes);
+                return StrictUtf8.GetString(bytes);
             }
             catch
             {
@@ -260,14 +305,13 @@ namespace NeonTxt
         public static void WriteUtf8NoBom(string path, string content)
         {
             string dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            File.WriteAllText(path, content ?? string.Empty, new UTF8Encoding(false));
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            File.WriteAllText(path, content ?? string.Empty, Utf8NoBom);
         }
 
         public void DeleteNoteToRecycleBin(NoteItem item)
         {
             if (item == null) return;
-            // Remove date hard link first so Recycle Bin cleanly receives the single file
             if (!string.IsNullOrEmpty(item.DateLinkFullPath) && File.Exists(item.DateLinkFullPath))
             {
                 try
@@ -279,8 +323,8 @@ namespace NeonTxt
             }
             if (File.Exists(item.FullPath))
             {
-                FileSystem.DeleteFile(item.FullPath, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin);
-                _bodyCache.Remove(item.FullPath);
+                SendFileToRecycleBin(item.FullPath);
+                lock (_cacheLock) { _itemCache.Remove(item.FullPath); }
             }
         }
 
@@ -314,9 +358,8 @@ namespace NeonTxt
             if (File.Exists(dest)) throw new IOException("目标文件名已存在。");
 
             File.Move(item.FullPath, dest);
-            _bodyCache.Remove(item.FullPath);
+            lock (_cacheLock) { _itemCache.Remove(item.FullPath); }
 
-            // Sync date hard link if it existed
             if (!string.IsNullOrEmpty(item.DateLinkFullPath) && File.Exists(item.DateLinkFullPath))
             {
                 try
@@ -339,49 +382,131 @@ namespace NeonTxt
             return dest;
         }
 
-        private Dictionary<string, IndexMetaEntry> LoadIndexEntries()
+        /// <summary>
+        /// Ultra-fast O(1) incremental upsert after saving a single managed note (avoids full 500-file disk rescan).
+        /// </summary>
+        public NoteItem UpsertSingleManagedNote(string fullPath, string bodyText)
         {
-            var dict = new Dictionary<string, IndexMetaEntry>(StringComparer.OrdinalIgnoreCase);
-            if (!File.Exists(IndexPath)) return dict;
+            string relPath = MakeRelativePath(NotesRoot, fullPath);
+            string bucket = "inbox";
+            string category = "待归档";
+
+            string normRel = relPath.Replace('\\', '/');
+            if (normRel.StartsWith("archive/by_category/", StringComparison.OrdinalIgnoreCase))
+            {
+                bucket = "archive";
+                string rest = normRel.Substring("archive/by_category/".Length);
+                int slash = rest.IndexOf('/');
+                category = slash > 0 ? rest.Substring(0, slash) : "已归档";
+            }
+            else if (normRel.StartsWith("archive/", StringComparison.OrdinalIgnoreCase))
+            {
+                bucket = "archive";
+                string rest = normRel.Substring("archive/".Length);
+                int slash = rest.IndexOf('/');
+                category = slash > 0 ? rest.Substring(0, slash) : "已归档";
+            }
+            else if (normRel.StartsWith("digests/", StringComparison.OrdinalIgnoreCase))
+            {
+                bucket = "digests";
+                category = "每日总结";
+            }
+
+            var metaMap = LoadIndexEntriesCached();
+            IndexMetaEntry meta;
+            metaMap.TryGetValue(normRel, out meta);
+
+            DateTime now = DateTime.Now;
+            DateTime nowUtc = DateTime.UtcNow;
+            long byteLen = Utf8NoBom.GetByteCount(bodyText ?? string.Empty);
+
+            NoteItem item = BuildNoteItemFromText(fullPath, normRel, bucket, category, bodyText ?? string.Empty, now, meta);
+            lock (_cacheLock)
+            {
+                _itemCache[fullPath] = new CachedNoteRecord
+                {
+                    LastWriteUtc = nowUtc,
+                    Length = byteLen,
+                    MetaSig = ComputeMetaSig(meta),
+                    Item = item
+                };
+            }
+            return item;
+        }
+
+        private Dictionary<string, IndexMetaEntry> LoadIndexEntriesCached()
+        {
+            if (!File.Exists(IndexPath))
+            {
+                if (_cachedMetaMap.Count > 0)
+                {
+                    _cachedMetaMap = new Dictionary<string, IndexMetaEntry>(StringComparer.OrdinalIgnoreCase);
+                    _cachedIndexMtimeUtc = DateTime.MinValue;
+                    _cachedIndexLen = -1;
+                }
+                return _cachedMetaMap;
+            }
+
             try
             {
-                string json = File.ReadAllText(IndexPath, Encoding.UTF8);
-                JavaScriptSerializer ser = new JavaScriptSerializer();
-                ser.MaxJsonLength = 32 * 1024 * 1024;
-                IndexFileModel model = ser.Deserialize<IndexFileModel>(json);
-                if (model != null && model.entries != null)
+                FileInfo fi = new FileInfo(IndexPath);
+                if (fi.LastWriteTimeUtc == _cachedIndexMtimeUtc && fi.Length == _cachedIndexLen)
                 {
-                    foreach (var kv in model.entries)
+                    return _cachedMetaMap;
+                }
+
+                string json = File.ReadAllText(IndexPath, Encoding.UTF8);
+                Dictionary<string, object> root = MiniJson.ParseObject(json);
+                var dict = new Dictionary<string, IndexMetaEntry>(StringComparer.OrdinalIgnoreCase);
+                object entriesObj;
+                if (root != null && root.TryGetValue("entries", out entriesObj))
+                {
+                    var entries = entriesObj as Dictionary<string, object>;
+                    if (entries != null)
                     {
-                        dict[kv.Key.Replace('\\', '/')] = kv.Value;
+                        foreach (var kv in entries)
+                        {
+                            var em = kv.Value as Dictionary<string, object>;
+                            if (em == null) continue;
+                            IndexMetaEntry entry = new IndexMetaEntry
+                            {
+                                relPath = MiniJson.GetString(em, "relPath", kv.Key),
+                                dateIndexRelPath = MiniJson.GetString(em, "dateIndexRelPath", ""),
+                                category = MiniJson.GetString(em, "category", ""),
+                                title = MiniJson.GetString(em, "title", ""),
+                                summary = MiniJson.GetString(em, "summary", ""),
+                                tags = MiniJson.GetStringList(em, "tags"),
+                                noteDate = MiniJson.GetString(em, "noteDate", "")
+                            };
+                            dict[kv.Key.Replace('\\', '/')] = entry;
+                        }
                     }
                 }
+                _cachedMetaMap = dict;
+                _cachedIndexMtimeUtc = fi.LastWriteTimeUtc;
+                _cachedIndexLen = fi.Length;
             }
             catch { }
-            return dict;
+            return _cachedMetaMap;
         }
 
         public List<NoteItem> ScanAll()
         {
             EnsureFolders();
-            var metaMap = LoadIndexEntries();
-            var list = new List<NoteItem>();
+            var metaMap = LoadIndexEntriesCached();
+            var candidates = new List<ScanCandidate>(128);
 
-            // 1. Inbox
-            ScanDirectory(InboxDir, "inbox", "待归档", "*.txt", metaMap, list);
+            CollectCandidates(InboxDir, "inbox", "待归档", "*.txt", candidates);
 
-            // 2. Canonical archived files under archive/by_category/<cat>/*.txt
             if (Directory.Exists(ByCategoryDir))
             {
                 string[] catDirs = Directory.GetDirectories(ByCategoryDir);
                 for (int i = 0; i < catDirs.Length; i++)
                 {
-                    string catName = Path.GetFileName(catDirs[i]);
-                    ScanDirectory(catDirs[i], "archive", catName, "*.txt", metaMap, list);
+                    CollectCandidates(catDirs[i], "archive", Path.GetFileName(catDirs[i]), "*.txt", candidates);
                 }
             }
 
-            // 2b. Backward compatibility for any legacy archive/<cat>/*.txt (strictly skip by_category and by_date!)
             if (Directory.Exists(ArchiveDir))
             {
                 string[] topDirs = Directory.GetDirectories(ArchiveDir);
@@ -393,13 +518,24 @@ namespace NeonTxt
                     {
                         continue;
                     }
-                    ScanDirectory(topDirs[i], "archive", name, "*.txt", metaMap, list);
+                    CollectCandidates(topDirs[i], "archive", name, "*.txt", candidates);
                 }
             }
 
-            // 3. Digests
-            ScanDirectory(DigestsDir, "digests", "每日总结", "*.md", metaMap, list);
-            ScanDirectory(DigestsDir, "digests", "每日总结", "*.txt", metaMap, list);
+            CollectCandidates(DigestsDir, "digests", "每日总结", "*.md", candidates);
+            CollectCandidates(DigestsDir, "digests", "每日总结", "*.txt", candidates);
+
+            int count = candidates.Count;
+            var list = new List<NoteItem>(count);
+
+            lock (_cacheLock)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    NoteItem item = LoadOrReuseCandidate(candidates[i], metaMap);
+                    if (item != null) list.Add(item);
+                }
+            }
 
             list.Sort(delegate(NoteItem a, NoteItem b)
             {
@@ -408,117 +544,142 @@ namespace NeonTxt
             return list;
         }
 
-        private void ScanDirectory(
-            string dir,
-            string bucket,
-            string category,
-            string pattern,
-            Dictionary<string, IndexMetaEntry> metaMap,
-            List<NoteItem> target)
+        private static void CollectCandidates(string dir, string bucket, string category, string pattern, List<ScanCandidate> target)
         {
             if (!Directory.Exists(dir)) return;
-            string[] files;
             try
             {
-                files = Directory.GetFiles(dir, pattern, System.IO.SearchOption.TopDirectoryOnly);
-            }
-            catch { return; }
-
-            for (int i = 0; i < files.Length; i++)
-            {
-                string filePath = files[i];
-                try
+                DirectoryInfo di = new DirectoryInfo(dir);
+                FileInfo[] files = di.GetFiles(pattern, SearchOption.TopDirectoryOnly);
+                for (int i = 0; i < files.Length; i++)
                 {
-                    FileInfo fi = new FileInfo(filePath);
-                    if (!fi.Exists) continue;
-
-                    string relPath = MakeRelativePath(NotesRoot, filePath);
-                    CachedBody cached = LoadBodyCached(fi);
-
-                    IndexMetaEntry meta;
-                    metaMap.TryGetValue(relPath, out meta);
-
-                    string baseName = Path.GetFileNameWithoutExtension(filePath);
-                    string displayTitle = (meta != null && !string.IsNullOrWhiteSpace(meta.title))
-                        ? meta.title
-                        : StripLeadingDate(baseName);
-
-                    string noteDate = (meta != null && !string.IsNullOrWhiteSpace(meta.noteDate))
-                        ? meta.noteDate
-                        : ExtractDateFromNameOrMtime(baseName, fi.LastWriteTime);
-
-                    string dateLinkFull = null;
-                    if (meta != null && !string.IsNullOrWhiteSpace(meta.dateIndexRelPath))
-                    {
-                        dateLinkFull = Path.Combine(NotesRoot, meta.dateIndexRelPath.Replace('/', '\\'));
-                    }
-
-                    string summary = (meta != null && !string.IsNullOrWhiteSpace(meta.summary))
-                        ? meta.summary
-                        : cached.PreviewLine;
-
-                    List<string> tags = (meta != null && meta.tags != null)
-                        ? new List<string>(meta.tags)
-                        : new List<string>();
-
-                    NoteItem item = new NoteItem
-                    {
-                        FullPath = filePath,
-                        RelPath = relPath,
-                        DateLinkFullPath = dateLinkFull,
-                        FileName = fi.Name,
-                        DisplayTitle = displayTitle,
-                        Category = category,
-                        NoteDate = noteDate,
-                        Bucket = bucket,
-                        Summary = summary,
-                        Tags = tags,
-                        ModifiedAt = fi.LastWriteTime,
-                        CharCount = cached.Text.Length,
-                        PreviewLine = cached.PreviewLine,
-                        BodyText = cached.Text,
-                        PinyinTitle = PinyinHelper.GetInitials(displayTitle + " " + baseName),
-                        PinyinCategory = PinyinHelper.GetInitials(category)
-                    };
-                    target.Add(item);
+                    target.Add(new ScanCandidate { Info = files[i], Bucket = bucket, Category = category });
                 }
-                catch { }
+            }
+            catch { }
+        }
+
+        private NoteItem LoadOrReuseCandidate(ScanCandidate cand, Dictionary<string, IndexMetaEntry> metaMap)
+        {
+            try
+            {
+                FileInfo fi = cand.Info;
+                string fullPath = fi.FullName;
+                string relPath = MakeRelativePath(NotesRoot, fullPath);
+
+                IndexMetaEntry meta;
+                metaMap.TryGetValue(relPath, out meta);
+                string metaSig = ComputeMetaSig(meta);
+
+                CachedNoteRecord rec;
+                if (_itemCache.TryGetValue(fullPath, out rec))
+                {
+                    if (rec.LastWriteUtc == fi.LastWriteTimeUtc
+                        && rec.Length == fi.Length
+                        && string.Equals(rec.MetaSig, metaSig, StringComparison.Ordinal))
+                    {
+                        return rec.Item;
+                    }
+                }
+
+                string text = ReadTextSmart(fullPath);
+                NoteItem item = BuildNoteItemFromText(fullPath, relPath, cand.Bucket, cand.Category, text, fi.LastWriteTime, meta);
+                _itemCache[fullPath] = new CachedNoteRecord
+                {
+                    LastWriteUtc = fi.LastWriteTimeUtc,
+                    Length = fi.Length,
+                    MetaSig = metaSig,
+                    Item = item
+                };
+                return item;
+            }
+            catch
+            {
+                return null;
             }
         }
 
-        private CachedBody LoadBodyCached(FileInfo fi)
+        private NoteItem BuildNoteItemFromText(
+            string fullPath,
+            string relPath,
+            string bucket,
+            string category,
+            string text,
+            DateTime modifiedAt,
+            IndexMetaEntry meta)
         {
-            CachedBody entry;
-            if (_bodyCache.TryGetValue(fi.FullName, out entry))
-            {
-                if (entry.LastWriteUtc == fi.LastWriteTimeUtc && entry.Length == fi.Length)
-                {
-                    return entry;
-                }
-            }
-            string text = ReadTextSmart(fi.FullName);
+            string fileName = Path.GetFileName(fullPath);
+            string baseName = Path.GetFileNameWithoutExtension(fullPath);
             string preview = ExtractPreviewLine(text);
-            entry = new CachedBody
+
+            string displayTitle = (meta != null && !string.IsNullOrWhiteSpace(meta.title))
+                ? meta.title
+                : StripLeadingDate(baseName);
+
+            string noteDate = (meta != null && !string.IsNullOrWhiteSpace(meta.noteDate))
+                ? meta.noteDate
+                : ExtractDateFromNameOrMtime(baseName, modifiedAt);
+
+            string dateLinkFull = null;
+            if (meta != null && !string.IsNullOrWhiteSpace(meta.dateIndexRelPath))
             {
-                LastWriteUtc = fi.LastWriteTimeUtc,
-                Length = fi.Length,
-                Text = text,
-                PreviewLine = preview
+                dateLinkFull = Path.Combine(NotesRoot, meta.dateIndexRelPath.Replace('/', '\\'));
+            }
+
+            string summary = (meta != null && !string.IsNullOrWhiteSpace(meta.summary))
+                ? meta.summary
+                : preview;
+
+            List<string> tags = (meta != null && meta.tags != null)
+                ? new List<string>(meta.tags)
+                : new List<string>();
+
+            NoteItem item = new NoteItem
+            {
+                FullPath = fullPath,
+                RelPath = relPath,
+                DateLinkFullPath = dateLinkFull,
+                FileName = fileName,
+                DisplayTitle = displayTitle,
+                Category = category,
+                NoteDate = noteDate,
+                Bucket = bucket,
+                Summary = summary,
+                Tags = tags,
+                ModifiedAt = modifiedAt,
+                CharCount = text.Length,
+                PreviewLine = preview,
+                BodyText = text,
+                PinyinTitle = PinyinHelper.GetInitials(displayTitle + " " + baseName),
+                PinyinCategory = PinyinHelper.GetInitials(category)
             };
-            _bodyCache[fi.FullName] = entry;
-            return entry;
+            item.RebuildSearchFields();
+            return item;
+        }
+
+        private static string ComputeMetaSig(IndexMetaEntry m)
+        {
+            if (m == null) return string.Empty;
+            return (m.title ?? "") + "|" + (m.summary ?? "") + "|" + (m.noteDate ?? "") + "|" + (m.dateIndexRelPath ?? "");
         }
 
         public static string ExtractPreviewLine(string text)
         {
             if (string.IsNullOrWhiteSpace(text)) return "(空文档)";
-            string[] lines = text.Replace("\r\n", "\n").Split('\n');
-            for (int i = 0; i < lines.Length; i++)
+            int len = text.Length;
+            int i = 0;
+            while (i < len)
             {
-                string line = lines[i].Trim();
-                if (line.Length > 0)
+                while (i < len && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n')) i++;
+                if (i >= len) break;
+                int start = i;
+                while (i < len && text[i] != '\r' && text[i] != '\n') i++;
+                int end = i;
+                while (end > start && (text[end - 1] == ' ' || text[end - 1] == '\t')) end--;
+                if (end > start)
                 {
-                    return line.Length > 68 ? line.Substring(0, 68) + "…" : line;
+                    int lineLen = end - start;
+                    return lineLen > 68 ? text.Substring(start, 68) + "…" : text.Substring(start, lineLen);
                 }
             }
             return "(空文档)";
@@ -526,9 +687,27 @@ namespace NeonTxt
 
         private static string ExtractDateFromNameOrMtime(string baseName, DateTime fallback)
         {
-            Match m = DatePattern.Match(baseName ?? "");
-            if (m.Success) return m.Groups[1].Value;
+            if (!string.IsNullOrEmpty(baseName) && baseName.Length >= 10)
+            {
+                int limit = baseName.Length - 10;
+                for (int i = 0; i <= limit; i++)
+                {
+                    if (IsDigit(baseName[i]) && IsDigit(baseName[i + 1]) && IsDigit(baseName[i + 2]) && IsDigit(baseName[i + 3])
+                        && baseName[i + 4] == '-'
+                        && IsDigit(baseName[i + 5]) && IsDigit(baseName[i + 6])
+                        && baseName[i + 7] == '-'
+                        && IsDigit(baseName[i + 8]) && IsDigit(baseName[i + 9]))
+                    {
+                        return baseName.Substring(i, 10);
+                    }
+                }
+            }
             return fallback.ToString("yyyy-MM-dd");
+        }
+
+        private static bool IsDigit(char c)
+        {
+            return c >= '0' && c <= '9';
         }
 
         private static string StripLeadingDate(string baseName)
@@ -540,8 +719,13 @@ namespace NeonTxt
             return baseName;
         }
 
-        private static string MakeRelativePath(string root, string full)
+        private string MakeRelativePath(string root, string full)
         {
+            string prefix = _notesRootPrefix;
+            if (!string.IsNullOrEmpty(prefix) && full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return full.Substring(prefix.Length).Replace('\\', '/');
+            }
             string r = Path.GetFullPath(root).TrimEnd('\\') + "\\";
             string f = Path.GetFullPath(full);
             if (f.StartsWith(r, StringComparison.OrdinalIgnoreCase))
@@ -555,7 +739,7 @@ namespace NeonTxt
         {
             if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
             char[] invalid = Path.GetInvalidFileNameChars();
-            StringBuilder sb = new StringBuilder();
+            StringBuilder sb = new StringBuilder(raw.Length);
             for (int i = 0; i < raw.Length; i++)
             {
                 char c = raw[i];
